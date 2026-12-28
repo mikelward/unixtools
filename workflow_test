@@ -97,6 +97,8 @@ _runs() {
 
     _awk=$(printf '%s\n' "$_expr" | sed \
         -e 's/always()/1/g' \
+        -e 's/!cancelled()/1/g' \
+        -e 's/^\${{ //' -e 's/ }}$//' \
         -e "s#format('refs/heads/{0}', github\.event\.repository\.default_branch)#\"refs/heads/$_default\"#g" \
         -e "s#github\.event_name#\"$_event\"#g" \
         -e "s#github\.ref#\"$_ref\"#g" \
@@ -143,22 +145,39 @@ _check "the gate follows a renamed default branch" \
 _check "the gate is still skipped on a branch under a renamed default" \
     no "$(_runs "$_gate" push refs/heads/main trunk)"
 
+# The jobs holding the lanes App's key run only from main's copy of the file:
+# a pull_request run, or one dispatched at a branch, uses the branch's.
+for _job in init finalize; do
+    _publisher=$(_condition $_job)
+    _contains "$_job's condition is read out of the workflow" "github.ref" "$_publisher"
+    _check "$_job runs for a pull request, from main's copy" \
+        yes "$(_runs "$_publisher" pull_request_target refs/heads/main main)"
+    _check "$_job runs on a push to main" \
+        yes "$(_runs "$_publisher" push refs/heads/main main)"
+    _check "$_job is skipped on a pull request's own copy" \
+        no "$(_runs "$_publisher" pull_request refs/pull/36/merge main)"
+    _check "$_job is skipped on a push to a branch" \
+        no "$(_runs "$_publisher" push refs/heads/claude/topic main)"
+    _check "$_job is skipped on a dispatch" \
+        no "$(_runs "$_publisher" workflow_dispatch refs/heads/main main)"
+done
+
 # SPEC.md's contract: builds and tests run on every push. The gate was
 # narrowed; the build must not be.
 _check "the build carries no ref condition" \
     "needs.classify.outputs.docs_only != 'true'" "$(_condition build)"
 _contains "push still covers every branch" 'branches: ["**"]' "$(cat "$_workflow")"
 
-# One workflow-level concurrency group. A pull request's runs share one, keyed
-# by number, and a newer push cancels the stale run. A push, to main or any
+# One workflow-level concurrency group. A pull request's runs share one per
+# event, keyed by number, and a newer push cancels the stale run. A push, to main or any
 # branch, is keyed by its run id and never canceled or evicted, so every push
 # still gets its build, even one commit pushed to several branches at once. An `edited` run queues rather than cancels: GitHub doesn't promise
 # to start runs in event order, so it could cancel the only run on a newer head.
 _main_event="(github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))"
 _check "the workflow declares one concurrency block" \
     1 "$(grep -c '^concurrency:$' "$_workflow")"
-_contains "the group keys a pull request by number and a push by its own run" \
-    "  group: ci-\${{ $_main_event && format('push-{0}', github.run_id) || github.event.pull_request.number || github.ref }}" \
+_contains "the group keys a pull request by event and number and a push by its own run" \
+    "  group: ci-\${{ $_main_event && format('push-{0}', github.run_id) || format('{0}-{1}', github.event_name, github.event.pull_request.number || github.ref) }}" \
     "$(cat "$_workflow")"
 _contains "a pull request push cancels the stale run, never a push run or an edit" \
     "  cancel-in-progress: \${{ !$_main_event && github.event.action != 'edited' }}" \
