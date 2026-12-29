@@ -1,17 +1,16 @@
 #!/bin/sh
 #
-# Tests for .github/workflows/ci.yml's merge-gate condition.
+# Tests for the conditions in .github/workflows/ci.yml that decide which runs
+# post the required `lanes` status.
 #
-# The gate settles a push by proving its commit heads no open pull request
-# (mikelward/lanes `settlePush`), and refuses when it does. This repo runs CI
-# on every branch, so on a pull request branch that refusal fired on every
-# push and `lanes (push)` was permanently red. The gate is therefore
-# restricted to the default branch on push — and that restriction is one line
-# of a workflow nothing else here exercises, so a later edit could silently
-# restore the red job, or take the gate away from pull requests entirely,
-# with the C tests all still passing.
+# This repo runs CI on every branch, but only main's own copy of the workflow
+# may post `lanes`: a branch's push has no verdict to give, and a pull
+# request's copy could be rewritten to always pass. That restriction is one
+# line per job of a workflow nothing else here exercises, so a later edit
+# could silently drop it, or stop the status being posted for pull requests
+# at all, with the C tests all still passing.
 #
-# What is checked is the DECISION, for the three combinations that matter:
+# What is checked is the DECISION, for each kind of run:
 # the condition string is read out of the workflow and evaluated, rather than
 # matched against a pattern that would go on passing after the condition
 # stopped meaning what it says.
@@ -122,33 +121,11 @@ _runs() {
     esac
 }
 
-_gate=$(_condition lanes)
-
-# An empty or unrecognized condition would make every case below vacuously
-# agree, so the extraction is proved before anything is evaluated.
-_contains "the gate's condition is read out of the workflow" "always()" "$_gate"
-_contains "the gate's condition guards on the event" "github.event_name" "$_gate"
-_contains "the gate's condition names the default branch" "default_branch" "$_gate"
-
-# The three combinations the restriction exists to get right.
-_check "the gate runs for a pull request" \
-    yes "$(_runs "$_gate" pull_request refs/pull/36/merge main)"
-_check "the gate runs on a push to the default branch" \
-    yes "$(_runs "$_gate" push refs/heads/main main)"
-_check "the gate is skipped on a push to a branch" \
-    no "$(_runs "$_gate" push refs/heads/claude/topic main)"
-
-# The default branch is read from the event rather than hard-coded, so a
-# rename does not silently turn the gate off on main's successor.
-_check "the gate follows a renamed default branch" \
-    yes "$(_runs "$_gate" push refs/heads/trunk trunk)"
-_check "the gate is still skipped on a branch under a renamed default" \
-    no "$(_runs "$_gate" push refs/heads/main trunk)"
-
 # The jobs holding the lanes App's key run only from main's copy of the file:
 # a pull_request run, or one dispatched at a branch, uses the branch's.
 for _job in init finalize; do
     _publisher=$(_condition $_job)
+    # An empty condition would make every case below vacuously agree.
     _contains "$_job's condition is read out of the workflow" "github.ref" "$_publisher"
     _check "$_job runs for a pull request, from main's copy" \
         yes "$(_runs "$_publisher" pull_request_target refs/heads/main main)"
@@ -162,8 +139,21 @@ for _job in init finalize; do
         no "$(_runs "$_publisher" workflow_dispatch refs/heads/main main)"
 done
 
-# SPEC.md's contract: builds and tests run on every push. The gate was
-# narrowed; the build must not be.
+# `lanes` is posted however the build ended: a job skipped because the build
+# failed would leave the status pending for good.
+_contains "finalize publishes a verdict when a job it waits for failed" \
+    '!cancelled()' "$(_condition finalize)"
+_finalize=$(awk '$0 == "  finalize:" { on = 1; next } on && /^  [^ ]/ { exit } on' "$_workflow")
+_contains "finalize decides the verdict" "mode: gate" "$_finalize"
+_contains "finalize waits for every other job" \
+    "needs: [init, classify, build]" "$_finalize"
+_contains "finalize reports the build's result" \
+    'build=${{ needs.build.result }}' "$_finalize"
+_check "a pull request starts one run, from main's copy" \
+    "pull_request_target:" "$(sed -n 's/^  \(pull_request[a-z_]*:\).*/\1/p' "$_workflow")"
+
+# SPEC.md's contract: builds and tests run on every push. Posting `lanes` is
+# limited to main's copy; the build must not be.
 _check "the build carries no ref condition" \
     "needs.classify.outputs.docs_only != 'true'" "$(_condition build)"
 _contains "push still covers every branch" 'branches: ["**"]' "$(cat "$_workflow")"
